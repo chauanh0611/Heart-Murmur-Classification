@@ -1,0 +1,265 @@
+from pathlib import Path
+import argparse
+import math
+
+import numpy as np
+import pandas as pd
+import soundfile as sf
+import matplotlib.pyplot as plt
+
+from scipy.signal import butter, filtfilt, resample_poly, find_peaks
+
+
+TARGET_FS = 4000
+FRAME_MS = 10
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_RECORDING_ID = "50336_MV"
+
+
+def bandpass_filter(x, fs, low=25.0, high=800.0, order=4):
+    nyq = 0.5 * fs
+    b, a = butter(order, [low / nyq, high / nyq], btype="band")
+    return filtfilt(b, a, x)
+
+
+def normalize_signal(x):
+    x = x.astype(np.float64)
+    x = x - np.mean(x)
+    scale = np.max(np.abs(x))
+    if scale == 0:
+        return x
+    return x / scale
+
+
+def load_audio(path, target_fs=TARGET_FS):
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Audio file not found: {path}")
+
+    x, fs = sf.read(path)
+    if x.ndim > 1:
+        x = np.mean(x, axis=1)
+
+    if fs != target_fs:
+        g = math.gcd(fs, target_fs)
+        up = target_fs // g
+        down = fs // g
+        x = resample_poly(x, up, down)
+        fs = target_fs
+
+    x = bandpass_filter(x, fs)
+    x = normalize_signal(x)
+    return x, fs
+
+
+def frame_signal(x, frame_len):
+    n_frames = len(x) // frame_len
+    trimmed = x[:n_frames * frame_len]
+    return trimmed.reshape(n_frames, frame_len)
+
+
+def compute_ami_aegi(x, fs, frame_ms=FRAME_MS):
+    frame_len = int(round(fs * frame_ms / 1000.0))
+    frames = frame_signal(x, frame_len)
+
+    means = frames.mean(axis=1, keepdims=True)
+    centered = frames - means
+
+    ami = np.mean(np.abs(centered), axis=1)
+    aegi = np.mean(np.abs(centered) ** 2, axis=1)
+
+    t_frames = (np.arange(len(ami)) * frame_len) / fs
+    return ami, aegi, t_frames
+
+
+def load_annotations(path):
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Annotation file not found: {path}")
+
+    df = pd.read_csv(path, sep=None, engine="python", header=None)
+
+    first_row = [str(v).strip().lower() for v in df.iloc[0].tolist()]
+    if any(v in {"start", "start_time", "begin"} for v in first_row):
+        df.columns = first_row
+        df = df.iloc[1:].reset_index(drop=True)
+    else:
+        df = df.iloc[:, :3]
+        df.columns = ["start", "end", "label"]
+
+    df.columns = [str(c).strip().lower() for c in df.columns]
+
+    rename = {}
+    for c in df.columns:
+        if c in {"start", "start_time", "begin"}:
+            rename[c] = "start"
+        elif c in {"end", "end_time", "stop"}:
+            rename[c] = "end"
+        elif c in {"label", "state", "segment"}:
+            rename[c] = "label"
+
+    df = df.rename(columns=rename)
+
+    label_map = {
+        "1": "s1",
+        "2": "systole",
+        "3": "s2",
+        "4": "diastole",
+    }
+    df["start"] = pd.to_numeric(df["start"])
+    df["end"] = pd.to_numeric(df["end"])
+    df["label"] = df["label"].astype(str).str.strip().str.lower().replace(label_map)
+    return df[["start", "end", "label"]].sort_values("start").reset_index(drop=True)
+
+
+def group_cycles(ann):
+    cycles = []
+    for i in range(len(ann) - 3):
+        labels = ann.loc[i:i+3, "label"].tolist()
+        if labels == ["s1", "systole", "s2", "diastole"]:
+            block = ann.iloc[i:i+4]
+            cycles.append({
+                "s1_start": float(block.iloc[0]["start"]),
+                "s1_end": float(block.iloc[0]["end"]),
+                "sys_start": float(block.iloc[1]["start"]),
+                "sys_end": float(block.iloc[1]["end"]),
+                "s2_start": float(block.iloc[2]["start"]),
+                "s2_end": float(block.iloc[2]["end"]),
+                "dia_start": float(block.iloc[3]["start"]),
+                "dia_end": float(block.iloc[3]["end"]),
+            })
+    return cycles
+
+
+def detect_peaks(ami, aegi, frame_ms=FRAME_MS):
+    distance_frames = max(1, int(round(0.15 / (frame_ms / 1000.0))))
+    idx, _ = find_peaks(ami, distance=distance_frames, prominence=np.std(ami) * 0.25)
+    peak_table = pd.DataFrame({
+        "time": idx * frame_ms / 1000.0,
+        "ami_peak": ami[idx],
+        "aegi_peak": aegi[idx]
+    })
+    return peak_table
+
+
+def plot_segmentation_steps(x, fs, ami, aegi, t_frames, ann, recording_id, save_dir="plots"):
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    t = np.arange(len(x)) / fs
+
+    fig, axes = plt.subplots(3, 1, figsize=(12, 8), sharex=True)
+
+    axes[0].plot(t, x)
+    axes[0].set_title(f"{recording_id} - Filtered PCG signal")
+    for _, row in ann.iterrows():
+        axes[0].axvspan(row["start"], row["end"], alpha=0.15)
+
+    axes[1].plot(t_frames, ami)
+    axes[1].set_title("AMI (10 ms frames)")
+
+    axes[2].plot(t_frames, aegi)
+    axes[2].set_title("AEGI (10 ms frames)")
+    axes[2].set_xlabel("Time (s)")
+
+    fig.tight_layout()
+    fig.savefig(save_dir / f"{recording_id}_segmentation_steps.png", dpi=150)
+    plt.show()
+
+
+def plot_cycle_overlay(x, fs, cycles, recording_id, save_dir="plots"):
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    t = np.arange(len(x)) / fs
+    plt.figure(figsize=(12, 4))
+    plt.plot(t, x)
+    for c in cycles:
+        plt.axvspan(c["s1_start"], c["s1_end"], alpha=0.2, label="S1")
+        plt.axvspan(c["sys_start"], c["sys_end"], alpha=0.2, label="Systole")
+        plt.axvspan(c["s2_start"], c["s2_end"], alpha=0.2, label="S2")
+        plt.axvspan(c["dia_start"], c["dia_end"], alpha=0.2, label="Diastole")
+    plt.title(f"{recording_id} - Beat region overlay")
+    plt.xlabel("Time (s)")
+    plt.tight_layout()
+    plt.savefig(save_dir / f"{recording_id}_cycle_overlay.png", dpi=150)
+    plt.show()
+
+
+def resolve_recording(recording, recordings_dir, annotations_dir):
+    recordings_dir = Path(recordings_dir)
+    annotations_dir = Path(annotations_dir)
+
+    if recording:
+        candidate = Path(recording)
+        if candidate.suffix == ".wav":
+            wav_path = candidate if candidate.exists() else recordings_dir / candidate.name
+            recording_id = wav_path.stem
+        else:
+            recording_id = recording
+            wav_path = recordings_dir / f"{recording_id}.wav"
+    else:
+        default_path = recordings_dir / f"{DEFAULT_RECORDING_ID}.wav"
+        if default_path.exists():
+            wav_path = default_path
+            recording_id = DEFAULT_RECORDING_ID
+        else:
+            recordings = sorted(recordings_dir.glob("*.wav"))
+            if not recordings:
+                raise FileNotFoundError(f"No WAV files found in {recordings_dir}")
+            wav_path = recordings[0]
+            recording_id = wav_path.stem
+
+    ann_path = annotations_dir / f"{recording_id}.tsv"
+
+    if not wav_path.exists():
+        examples = ", ".join(p.stem for p in sorted(recordings_dir.glob("*.wav"))[:5])
+        raise FileNotFoundError(
+            f"Audio file not found: {wav_path}. "
+            f"Use one of the available recording ids, for example: {examples}"
+        )
+    if not ann_path.exists():
+        raise FileNotFoundError(f"Annotation file not found: {ann_path}")
+
+    return recording_id, wav_path, ann_path
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Load, segment, and plot one PCG recording with its annotations."
+    )
+    parser.add_argument(
+        "recording",
+        nargs="?",
+        help="Recording id such as 50336_MV, or a WAV path. Defaults to 50336_MV.",
+    )
+    parser.add_argument(
+        "--recordings-dir",
+        default=REPO_ROOT / "dataset" / "recordings",
+        type=Path,
+        help="Directory containing WAV files.",
+    )
+    parser.add_argument(
+        "--annotations-dir",
+        default=REPO_ROOT / "dataset" / "annotations",
+        type=Path,
+        help="Directory containing TSV annotation files.",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    recording_id, wav_path, ann_path = resolve_recording(
+        args.recording,
+        args.recordings_dir,
+        args.annotations_dir,
+    )
+
+    x, fs = load_audio(wav_path)
+    ann = load_annotations(ann_path)
+    ami, aegi, t_frames = compute_ami_aegi(x, fs)
+    cycles = group_cycles(ann)
+
+    plot_segmentation_steps(x, fs, ami, aegi, t_frames, ann, recording_id)
+    plot_cycle_overlay(x, fs, cycles, recording_id)

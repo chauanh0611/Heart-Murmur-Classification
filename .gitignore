@@ -1,2 +1,5 @@
 the-circor-digiscope-phonocardiogram-dataset-1.0.3/
 dataset/
+venv/
+.venv/
+env/

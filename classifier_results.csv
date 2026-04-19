@@ -1,0 +1,2 @@
+model,accuracy,weighted_f1,status
+gb,0.8528784648187633,0.8328234603380611,ok

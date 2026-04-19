@@ -1,0 +1,309 @@
+from pathlib import Path
+import argparse
+import importlib.machinery
+import importlib.util
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from scipy.signal import welch
+from scipy.fft import rfft, rfftfreq
+from scipy.stats import skew, kurtosis
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+
+
+def load_segmentation_helpers():
+    module_path = SCRIPT_DIR / "replicate_load_and_segment"
+    loader = importlib.machinery.SourceFileLoader("replicate_load_and_segment", str(module_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+segmentation = load_segmentation_helpers()
+load_audio = segmentation.load_audio
+load_annotations = segmentation.load_annotations
+compute_ami_aegi = segmentation.compute_ami_aegi
+group_cycles = segmentation.group_cycles
+
+
+MAX_BEATS_PER_RECORDING = 10
+
+
+def extract_signal_segment(x, fs, start_sec, end_sec):
+    i0 = max(0, int(round(start_sec * fs)))
+    i1 = min(len(x), int(round(end_sec * fs)))
+    return x[i0:i1]
+
+
+def safe_stats(x, prefix):
+    if len(x) == 0:
+        return {
+            f"{prefix}_mean": np.nan,
+            f"{prefix}_min": np.nan,
+            f"{prefix}_max": np.nan,
+            f"{prefix}_var": np.nan,
+            f"{prefix}_std": np.nan,
+            f"{prefix}_rms": np.nan,
+            f"{prefix}_energy": np.nan,
+            f"{prefix}_skew": np.nan,
+            f"{prefix}_kurtosis": np.nan,
+        }
+
+    return {
+        f"{prefix}_mean": float(np.mean(x)),
+        f"{prefix}_min": float(np.min(x)),
+        f"{prefix}_max": float(np.max(x)),
+        f"{prefix}_var": float(np.var(x)),
+        f"{prefix}_std": float(np.std(x)),
+        f"{prefix}_rms": float(np.sqrt(np.mean(x ** 2))),
+        f"{prefix}_energy": float(np.sum(x ** 2)),
+        f"{prefix}_skew": float(skew(x)) if len(x) > 2 else np.nan,
+        f"{prefix}_kurtosis": float(kurtosis(x)) if len(x) > 3 else np.nan,
+    }
+
+
+def spectral_stats(x, fs, prefix):
+    if len(x) < 8:
+        return {
+            f"{prefix}_spec_centroid": np.nan,
+            f"{prefix}_spec_bandwidth": np.nan,
+            f"{prefix}_spec_peakfreq": np.nan,
+            f"{prefix}_dom_freq_fft": np.nan,
+        }
+
+    freqs, psd = welch(x, fs=fs, nperseg=min(256, len(x)))
+    psd = np.maximum(psd, 1e-12)
+    total = np.sum(psd)
+
+    centroid = np.sum(freqs * psd) / total
+    bandwidth = np.sqrt(np.sum(((freqs - centroid) ** 2) * psd) / total)
+    peakfreq = freqs[np.argmax(psd)]
+
+    fft_mag = np.abs(rfft(x))
+    fft_freq = rfftfreq(len(x), d=1 / fs)
+    dom_freq = fft_freq[np.argmax(fft_mag)]
+
+    return {
+        f"{prefix}_spec_centroid": float(centroid),
+        f"{prefix}_spec_bandwidth": float(bandwidth),
+        f"{prefix}_spec_peakfreq": float(peakfreq),
+        f"{prefix}_dom_freq_fft": float(dom_freq),
+    }
+
+
+def burg_ar(x, order=2):
+    x = np.asarray(x, dtype=np.float64)
+    x = x - np.mean(x)
+
+    if len(x) <= order + 1:
+        return np.full(order, np.nan)
+
+    ef = x[1:].copy()
+    eb = x[:-1].copy()
+    a = np.zeros(order + 1)
+    a[0] = 1.0
+
+    for m in range(order):
+        num = -2.0 * np.dot(eb, ef)
+        den = np.dot(ef, ef) + np.dot(eb, eb)
+        k = 0.0 if den == 0 else num / den
+
+        a_new = a.copy()
+        for i in range(1, m + 2):
+            a_new[i] = a[i] + k * a[m + 1 - i]
+        a = a_new
+
+        ef_old = ef
+        eb_old = eb
+        ef = ef_old[1:] + k * eb_old[1:]
+        eb = eb_old[:-1] + k * ef_old[:-1]
+
+        if len(ef) == 0 or len(eb) == 0:
+            break
+
+    return a[1:order+1]
+
+
+def pitch_from_ar2(x, fs):
+    coeffs = burg_ar(x, order=2)
+    if np.any(np.isnan(coeffs)):
+        return np.nan
+
+    a1, a2 = coeffs[0], coeffs[1]
+    disc = 4 * a2 - a1 ** 2
+    if disc <= 0 or a1 == 0:
+        return np.nan
+
+    omega = np.arctan(np.sqrt(disc) / a1)
+    return float(abs((fs / (2 * np.pi)) * omega))
+
+
+def extract_beat_features(x, fs, cycle, ami, aegi, t_frames):
+    s1 = extract_signal_segment(x, fs, cycle["s1_start"], cycle["s1_end"])
+    sys = extract_signal_segment(x, fs, cycle["sys_start"], cycle["sys_end"])
+    s2 = extract_signal_segment(x, fs, cycle["s2_start"], cycle["s2_end"])
+    dia = extract_signal_segment(x, fs, cycle["dia_start"], cycle["dia_end"])
+    whole = extract_signal_segment(x, fs, cycle["s1_start"], cycle["dia_end"])
+
+    feats = {
+        "dur_s1": cycle["s1_end"] - cycle["s1_start"],
+        "dur_sys": cycle["sys_end"] - cycle["sys_start"],
+        "dur_s2": cycle["s2_end"] - cycle["s2_start"],
+        "dur_dia": cycle["dia_end"] - cycle["dia_start"],
+        "dur_cycle": cycle["dia_end"] - cycle["s1_start"],
+        "pitch_ar2_sys": pitch_from_ar2(sys, fs),
+        "pitch_ar2_cycle": pitch_from_ar2(whole, fs),
+    }
+
+    feats.update(safe_stats(s1, "s1"))
+    feats.update(safe_stats(sys, "sys"))
+    feats.update(safe_stats(s2, "s2"))
+    feats.update(safe_stats(dia, "dia"))
+
+    feats.update(spectral_stats(s1, fs, "s1"))
+    feats.update(spectral_stats(sys, fs, "sys"))
+    feats.update(spectral_stats(s2, fs, "s2"))
+    feats.update(spectral_stats(dia, fs, "dia"))
+
+    s1_mask = (t_frames >= cycle["s1_start"]) & (t_frames < cycle["s1_end"])
+    s2_mask = (t_frames >= cycle["s2_start"]) & (t_frames < cycle["s2_end"])
+    sys_mask = (t_frames >= cycle["sys_start"]) & (t_frames < cycle["sys_end"])
+
+    s1_ami_peak = np.max(ami[s1_mask]) if np.any(s1_mask) else np.nan
+    s2_ami_peak = np.max(ami[s2_mask]) if np.any(s2_mask) else np.nan
+    sys_ami_peak = np.max(ami[sys_mask]) if np.any(sys_mask) else np.nan
+
+    s1_aegi_peak = np.max(aegi[s1_mask]) if np.any(s1_mask) else np.nan
+    s2_aegi_peak = np.max(aegi[s2_mask]) if np.any(s2_mask) else np.nan
+
+    feats["s1_ami_peak"] = s1_ami_peak
+    feats["s2_ami_peak"] = s2_ami_peak
+    feats["sys_ami_peak"] = sys_ami_peak
+    feats["s1_aegi_peak"] = s1_aegi_peak
+    feats["s2_aegi_peak"] = s2_aegi_peak
+    feats["ami_peak_diff_s1_s2"] = s1_ami_peak - s2_ami_peak if not np.isnan(s1_ami_peak) and not np.isnan(s2_ami_peak) else np.nan
+    feats["aegi_peak_diff_s1_s2"] = s1_aegi_peak - s2_aegi_peak if not np.isnan(s1_aegi_peak) and not np.isnan(s2_aegi_peak) else np.nan
+
+    return feats
+
+
+def build_feature_table(recordings_dir, annotations_dir, labels_csv, recording_ids=None):
+    labels_df = pd.read_csv(labels_csv)
+    if recording_ids:
+        recording_ids = {str(rid) for rid in recording_ids}
+        labels_df = labels_df[labels_df["recording_id"].astype(str).isin(recording_ids)]
+
+        missing = recording_ids - set(labels_df["recording_id"].astype(str))
+        if missing:
+            examples = ", ".join(labels_df["recording_id"].astype(str).head(5))
+            raise ValueError(
+                f"Recording id(s) not found in labels.csv: {', '.join(sorted(missing))}. "
+                f"Examples: {examples}"
+            )
+
+    rows = []
+
+    for _, row in labels_df.iterrows():
+        rid = str(row["recording_id"])
+        wav_path = Path(recordings_dir) / f"{rid}.wav"
+        ann_path = Path(annotations_dir) / f"{rid}.tsv"
+
+        if not wav_path.exists() or not ann_path.exists():
+            continue
+
+        x, fs = load_audio(wav_path)
+        ann = load_annotations(ann_path)
+        ami, aegi, t_frames = compute_ami_aegi(x, fs)
+        cycles = group_cycles(ann)[:MAX_BEATS_PER_RECORDING]
+
+        for beat_index, cycle in enumerate(cycles):
+            feats = extract_beat_features(x, fs, cycle, ami, aegi, t_frames)
+            feats["recording_id"] = rid
+            feats["beat_index"] = beat_index
+
+            for col in labels_df.columns:
+                if col != "recording_id":
+                    feats[col] = row[col]
+
+            rows.append(feats)
+
+    return pd.DataFrame(rows)
+
+
+def plot_feature_distributions(df, save_dir="plots"):
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    numeric_cols = [
+        "pitch_ar2_sys",
+        "dur_sys",
+        "s1_ami_peak",
+        "s2_ami_peak",
+        "sys_spec_peakfreq"
+    ]
+
+    for col in numeric_cols:
+        if col in df.columns:
+            plt.figure(figsize=(7, 4))
+            plt.hist(df[col].dropna(), bins=30)
+            plt.title(f"Distribution of {col}")
+            plt.xlabel(col)
+            plt.ylabel("Count")
+            plt.tight_layout()
+            plt.savefig(save_dir / f"{col}_hist.png", dpi=150)
+            plt.show()
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Extract beat-level features from one or more PCG recordings."
+    )
+    parser.add_argument(
+        "recording_ids",
+        nargs="*",
+        help="Optional recording id(s), for example 13918_TV. Omit to process all labels.csv rows.",
+    )
+    parser.add_argument(
+        "--recordings-dir",
+        default=REPO_ROOT / "dataset" / "recordings",
+        type=Path,
+        help="Directory containing WAV files.",
+    )
+    parser.add_argument(
+        "--annotations-dir",
+        default=REPO_ROOT / "dataset" / "annotations",
+        type=Path,
+        help="Directory containing TSV annotation files.",
+    )
+    parser.add_argument(
+        "--labels-csv",
+        default=REPO_ROOT / "dataset" / "labels.csv",
+        type=Path,
+        help="CSV containing recording labels.",
+    )
+    parser.add_argument(
+        "--output",
+        default=REPO_ROOT / "beat_features.csv",
+        type=Path,
+        help="Output CSV path.",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    df = build_feature_table(
+        args.recordings_dir,
+        args.annotations_dir,
+        args.labels_csv,
+        args.recording_ids,
+    )
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(args.output, index=False)
+    print(df.shape)
+    plot_feature_distributions(df)

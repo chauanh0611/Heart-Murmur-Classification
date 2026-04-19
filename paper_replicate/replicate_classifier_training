@@ -1,0 +1,307 @@
+from pathlib import Path
+import argparse
+
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.base import clone
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay, accuracy_score, f1_score
+from sklearn.ensemble import RandomForestClassifier, AdaBoostClassifier, GradientBoostingClassifier, VotingClassifier
+from sklearn.svm import SVC
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def get_xgb_classifier():
+    try:
+        from xgboost import XGBClassifier
+    except Exception as exc:
+        print(f"Skipping XGBoost models: {exc}")
+        return None
+
+    return XGBClassifier(
+        n_estimators=300,
+        max_depth=4,
+        learning_rate=0.05,
+        subsample=0.9,
+        colsample_bytree=0.9,
+        objective="binary:logistic",
+        eval_metric="logloss",
+        random_state=42
+    )
+
+
+def make_models():
+    rf = RandomForestClassifier(
+        n_estimators=300,
+        class_weight="balanced",
+        random_state=42,
+        n_jobs=-1
+    )
+
+    svm = SVC(
+        kernel="rbf",
+        C=2.0,
+        gamma="scale",
+        probability=True,
+        class_weight="balanced",
+        random_state=42
+    )
+
+    ada = AdaBoostClassifier(
+        n_estimators=200,
+        learning_rate=0.5,
+        random_state=42
+    )
+
+    gb = GradientBoostingClassifier(
+        n_estimators=250,
+        learning_rate=0.05,
+        max_depth=3,
+        random_state=42
+    )
+
+    base = {
+        "rf": rf,
+        "svm": svm,
+        "ada": ada,
+        "gb": gb,
+        "voting_no_xgb": VotingClassifier(
+            estimators=[("svm", clone(svm)), ("gb", clone(gb)), ("ada", clone(ada)), ("rf", clone(rf))],
+            voting="soft"
+        ),
+    }
+
+    xgb = get_xgb_classifier()
+    if xgb is not None:
+        base["xgb"] = xgb
+        base["voting_a"] = VotingClassifier(
+            estimators=[("svm", clone(svm)), ("xgb", clone(xgb)), ("ada", clone(ada))],
+            voting="soft"
+        )
+        base["voting_b"] = VotingClassifier(
+            estimators=[("svm", clone(svm)), ("xgb", clone(xgb)), ("gb", clone(gb))],
+            voting="soft"
+        )
+        base["voting_c"] = VotingClassifier(
+            estimators=[
+                ("svm", clone(svm)),
+                ("xgb", clone(xgb)),
+                ("gb", clone(gb)),
+                ("ada", clone(ada)),
+                ("rf", clone(rf)),
+            ],
+            voting="soft"
+        )
+
+    wrapped = {}
+    for name, clf in base.items():
+        wrapped[name] = Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+            ("clf", clf)
+        ])
+    return wrapped
+
+
+def plot_conf_matrix(y_true, y_pred, labels, title, save_path):
+    cm = confusion_matrix(y_true, y_pred, labels=range(len(labels)))
+    disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=labels)
+    disp.plot()
+    plt.title(title)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150)
+    plt.show()
+
+
+def split_by_recording(df, y, test_size=0.2, random_state=42):
+    recording_targets = (
+        pd.DataFrame({"recording_id": df["recording_id"], "target": y})
+        .drop_duplicates("recording_id")
+    )
+
+    class_counts = recording_targets["target"].value_counts()
+    stratify = recording_targets["target"] if class_counts.min() >= 2 else None
+
+    train_ids, test_ids = train_test_split(
+        recording_targets["recording_id"],
+        test_size=test_size,
+        random_state=random_state,
+        stratify=stratify,
+    )
+
+    train_mask = df["recording_id"].isin(train_ids)
+    test_mask = df["recording_id"].isin(test_ids)
+    return train_mask, test_mask
+
+
+def train_for_target(df, target_col, save_dir="plots", test_size=0.2, selected_models=None):
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    if target_col not in df.columns:
+        raise ValueError(f"Target column not found: {target_col}")
+    if "recording_id" not in df.columns:
+        raise ValueError("Expected a recording_id column for recording-level train/test splitting.")
+
+    drop_cols = {
+        "recording_id", "beat_index",
+        "murmur_present", "murmur_timing", "murmur_configuration",
+        "murmur_quality", "murmur_pitch"
+    }
+
+    usable = df.dropna(subset=[target_col]).copy()
+    if usable.empty:
+        raise ValueError(f"No rows have labels for target column: {target_col}")
+
+    feature_cols = [c for c in usable.columns if c not in drop_cols]
+    X = usable[feature_cols].apply(pd.to_numeric, errors="coerce")
+    y_raw = usable[target_col].astype(str)
+
+    le = LabelEncoder()
+    y = le.fit_transform(y_raw)
+
+    if len(le.classes_) < 2:
+        raise ValueError(
+            f"Need at least two classes to train {target_col}; found only {list(le.classes_)}."
+        )
+
+    train_mask, test_mask = split_by_recording(usable, y, test_size=test_size)
+    X_train = X.loc[train_mask]
+    X_test = X.loc[test_mask]
+    y_train = y[train_mask.to_numpy()]
+    y_test = y[test_mask.to_numpy()]
+
+    if len(set(y_train)) < 2 or len(set(y_test)) < 2:
+        raise ValueError(
+            "The recording-level split did not include every class in both train and test. "
+            "Try a larger dataset or a different --test-size."
+        )
+
+    models = make_models()
+    if selected_models:
+        if "all" in selected_models:
+            selected_models = set(models)
+        else:
+            selected_models = set(selected_models)
+        models = {name: model for name, model in models.items() if name in selected_models}
+        missing = selected_models - set(models)
+        if missing:
+            raise ValueError(f"Unknown or unavailable model(s): {', '.join(sorted(missing))}")
+
+    results = []
+
+    for name, model in models.items():
+        try:
+            model.fit(X_train, y_train)
+            pred = model.predict(X_test)
+        except Exception as exc:
+            print(f"Skipping {name}: {exc}")
+            results.append({
+                "model": name,
+                "accuracy": None,
+                "weighted_f1": None,
+                "status": f"failed: {exc}",
+            })
+            continue
+
+        acc = accuracy_score(y_test, pred)
+        f1 = f1_score(y_test, pred, average="weighted", zero_division=0)
+
+        results.append({
+            "model": name,
+            "accuracy": acc,
+            "weighted_f1": f1,
+            "status": "ok",
+        })
+
+        plot_conf_matrix(
+            y_test,
+            pred,
+            le.classes_,
+            f"{target_col} - {name}",
+            save_dir / f"{target_col}_{name}_cm.png"
+        )
+
+    results_df = pd.DataFrame(results).sort_values("weighted_f1", ascending=False, na_position="last")
+    print(f"\nResults for {target_col}")
+    print(f"Rows: train={len(X_train)}, test={len(X_test)}")
+    print(f"Recordings: train={usable.loc[train_mask, 'recording_id'].nunique()}, test={usable.loc[test_mask, 'recording_id'].nunique()}")
+    print(f"Classes: {list(le.classes_)}")
+    print(results_df)
+    return results_df
+
+
+def plot_model_comparison(results_df, target_col, save_dir="plots"):
+    save_dir = Path(save_dir)
+    results_df = results_df.dropna(subset=["weighted_f1"])
+    if results_df.empty:
+        return
+
+    plt.figure(figsize=(9, 4))
+    plt.bar(results_df["model"], results_df["weighted_f1"])
+    plt.title(f"{target_col} - Weighted F1 by model")
+    plt.ylabel("Weighted F1")
+    plt.xticks(rotation=45)
+    plt.tight_layout()
+    plt.savefig(Path(save_dir) / f"{target_col}_model_comparison.png", dpi=150)
+    plt.show()
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Train murmur classifiers from beat_features.csv.")
+    parser.add_argument(
+        "--features-csv",
+        default=REPO_ROOT / "beat_features.csv",
+        type=Path,
+        help="Path to the feature CSV produced by replicate_feature_extraction.",
+    )
+    parser.add_argument(
+        "--target",
+        default="murmur_present",
+        help="Target column to train, for example murmur_present or murmur_timing.",
+    )
+    parser.add_argument(
+        "--save-dir",
+        default=REPO_ROOT / "plots",
+        type=Path,
+        help="Directory for confusion matrices and model comparison plots.",
+    )
+    parser.add_argument(
+        "--results-csv",
+        default=REPO_ROOT / "classifier_results.csv",
+        type=Path,
+        help="Where to save model metrics.",
+    )
+    parser.add_argument(
+        "--test-size",
+        default=0.2,
+        type=float,
+        help="Fraction of recordings to hold out for testing.",
+    )
+    parser.add_argument(
+        "--models",
+        nargs="*",
+        default=["rf", "ada", "gb"],
+        help="Models to run. Defaults to rf ada gb. Use --models all to run every available model.",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    df = pd.read_csv(args.features_csv)
+    results = train_for_target(
+        df,
+        args.target,
+        save_dir=args.save_dir,
+        test_size=args.test_size,
+        selected_models=args.models,
+    )
+    args.results_csv.parent.mkdir(parents=True, exist_ok=True)
+    results.to_csv(args.results_csv, index=False)
+    plot_model_comparison(results, args.target, args.save_dir)
